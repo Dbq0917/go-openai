@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	utils "github.com/sashabaranov/go-openai/internal"
@@ -74,6 +75,112 @@ func TestStreamReaderRecvRaw(t *testing.T) {
 		t.Fatalf("Did not return raw line: %v", err)
 	}
 	if !bytes.Equal(rawLine, []byte("{\"key\": \"value\"}")) {
+		t.Fatalf("Did not return raw line: %v", string(rawLine))
+	}
+}
+
+func TestStreamReaderSkipsSSEMetadataWithoutCountingAsEmpty(t *testing.T) {
+	stream := &streamReader[ChatCompletionStreamResponse]{
+		emptyMessagesLimit: 1,
+		reader: bufio.NewReader(bytes.NewReader([]byte(
+			": heartbeat\n\n" +
+				"event: message\n" +
+				"id: 1\n" +
+				"retry: 10\n" +
+				"data: {\"key\": \"value\"}\n\n",
+		))),
+	}
+
+	rawLine, err := stream.RecvRaw()
+	if err != nil {
+		t.Fatalf("Did not return raw line: %v", err)
+	}
+	if !bytes.Equal(rawLine, []byte("{\"key\": \"value\"}")) {
+		t.Fatalf("Did not return raw line: %v", string(rawLine))
+	}
+}
+
+func TestStreamReaderCombinesMultilineDataAtEventBoundary(t *testing.T) {
+	stream := &streamReader[ChatCompletionStreamResponse]{
+		emptyMessagesLimit: 1,
+		reader: bufio.NewReader(bytes.NewReader([]byte(
+			"data: {\"key\":\n" +
+				"data: \"value\",\n" +
+				"data: \"other\": \"value\"}\n\n" +
+				"data: second\n\n",
+		))),
+	}
+
+	rawLine, err := stream.RecvRaw()
+	if err != nil {
+		t.Fatalf("Did not return first event: %v", err)
+	}
+	expected := []byte("{\"key\":\n\"value\",\n\"other\": \"value\"}")
+	if !bytes.Equal(rawLine, expected) {
+		t.Fatalf("Unexpected first event: %q; expected %q", rawLine, expected)
+	}
+
+	rawLine, err = stream.RecvRaw()
+	if err != nil {
+		t.Fatalf("Did not return second event: %v", err)
+	}
+	if !bytes.Equal(rawLine, []byte("second")) {
+		t.Fatalf("Unexpected second event: %q", rawLine)
+	}
+}
+
+func TestStreamReaderUnmarshalsMultilineErrorPayload(t *testing.T) {
+	stream := &streamReader[ChatCompletionStreamResponse]{
+		emptyMessagesLimit: 1,
+		reader: bufio.NewReader(bytes.NewReader([]byte(
+			"data: {\"error\":\n" +
+				"data: {\"message\":\"The server had an error\",\n" +
+				"data: \"type\":\"server_error\",\"param\":null,\"code\":null}}\n\n",
+		))),
+		errAccumulator: utils.NewErrorAccumulator(),
+		unmarshaler:    &utils.JSONUnmarshaler{},
+	}
+
+	_, err := stream.Recv()
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("Did not return APIError: %v", err)
+	}
+	if apiErr.Message != "The server had an error" {
+		t.Fatalf("Unexpected APIError message: %q", apiErr.Message)
+	}
+}
+
+func TestStreamReaderStopsImmediatelyAtDone(t *testing.T) {
+	stream := &streamReader[ChatCompletionStreamResponse]{
+		emptyMessagesLimit: 1,
+		reader: bufio.NewReader(bytes.NewReader([]byte(
+			"event: done\n" +
+				"data: [DONE]\n" +
+				"data: ignored\n\n",
+		))),
+	}
+
+	_, err := stream.RecvRaw()
+	checks.ErrorIs(t, err, io.EOF, "expected [DONE] to finish the stream")
+	if !stream.isFinished {
+		t.Fatal("stream was not marked finished")
+	}
+}
+
+func TestStreamReaderSkipsHeartbeatComments(t *testing.T) {
+	stream := &streamReader[ChatCompletionStreamResponse]{
+		emptyMessagesLimit: 1,
+		reader: bufio.NewReader(bytes.NewReader([]byte(
+			strings.Repeat(": ping\n\n", 10) + "data: value\n\n",
+		))),
+	}
+
+	rawLine, err := stream.RecvRaw()
+	if err != nil {
+		t.Fatalf("Did not return raw line: %v", err)
+	}
+	if !bytes.Equal(rawLine, []byte("value")) {
 		t.Fatalf("Did not return raw line: %v", string(rawLine))
 	}
 }

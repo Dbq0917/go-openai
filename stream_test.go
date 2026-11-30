@@ -192,8 +192,8 @@ func TestCreateCompletionStreamTooManyEmptyStreamMessagesError(t *testing.T) {
 		data := `{"id":"1","object":"completion","created":1598069254,"model":"text-davinci-002","choices":[{"text":"response1","finish_reason":"max_tokens"}]}`
 		dataBytes = append(dataBytes, []byte("data: "+data+"\n\n")...)
 
-		// Totally 301 empty messages (300 is the limit)
-		for i := 0; i < 299; i++ {
+		// Totally 301 empty events (300 is the limit)
+		for i := 0; i < 301; i++ {
 			dataBytes = append(dataBytes, '\n')
 		}
 

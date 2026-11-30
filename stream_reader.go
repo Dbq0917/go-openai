@@ -57,33 +57,62 @@ func (stream *streamReader[T]) RecvRaw() ([]byte, error) {
 func (stream *streamReader[T]) processLines() ([]byte, error) {
 	var (
 		emptyMessagesCount uint
+		hasData            bool
+		data               []byte
 		hasErrorPrefix     bool
+		hasMetadata        bool
 	)
 
 	for {
 		rawLine, readErr := stream.reader.ReadBytes('\n')
-		if readErr != nil || hasErrorPrefix {
-			respErr := stream.unmarshalError()
-			// respErr.Error can be nil even when respErr itself isn't:
-			// any payload that round-trips through unmarshaler.Unmarshal
-			// (an empty object, an aborted partial frame after context
-			// cancellation, etc.) ends up as a non-nil *ErrorResponse with
-			// a nil Error field. Wrapping that produced the famously
-			// useless "error, <nil>" message in #1060.
-			if respErr != nil && respErr.Error != nil {
-				return nil, fmt.Errorf("error, %w", respErr.Error)
+		if readErr != nil && len(rawLine) == 0 {
+			if hasData {
+				return stream.dispatchEvent(data, hasErrorPrefix)
 			}
-			return nil, readErr
+			return stream.handleReadError(readErr)
 		}
 
 		noSpaceLine := bytes.TrimSpace(rawLine)
+		if len(noSpaceLine) == 0 {
+			if hasData {
+				return stream.dispatchEvent(data, hasErrorPrefix)
+			}
+			if readErr != nil {
+				return stream.handleReadError(readErr)
+			}
+
+			if hasMetadata {
+				hasMetadata = false
+				continue
+			}
+
+			if writeErr := stream.errAccumulator.Write(nil); writeErr != nil {
+				return nil, writeErr
+			}
+			emptyMessagesCount++
+			if emptyMessagesCount > stream.emptyMessagesLimit {
+				return nil, ErrTooManyEmptyStreamMessages
+			}
+
+			continue
+		}
+
+		if isSSEMetadata(noSpaceLine) {
+			hasMetadata = true
+			if readErr != nil {
+				if hasData {
+					return stream.dispatchEvent(data, hasErrorPrefix)
+				}
+				return stream.handleReadError(readErr)
+			}
+			continue
+		}
+
+		hasMetadata = false
 		if errorPrefix.Match(noSpaceLine) {
 			hasErrorPrefix = true
 		}
-		if !headerData.Match(noSpaceLine) || hasErrorPrefix {
-			if hasErrorPrefix {
-				noSpaceLine = headerData.ReplaceAll(noSpaceLine, nil)
-			}
+		if !headerData.Match(noSpaceLine) {
 			writeErr := stream.errAccumulator.Write(noSpaceLine)
 			if writeErr != nil {
 				return nil, writeErr
@@ -102,8 +131,49 @@ func (stream *streamReader[T]) processLines() ([]byte, error) {
 			return nil, io.EOF
 		}
 
-		return noPrefixLine, nil
+		if hasData {
+			data = append(data, '\n')
+		}
+		data = append(data, noPrefixLine...)
+		hasData = true
 	}
+}
+
+func isSSEMetadata(line []byte) bool {
+	return bytes.HasPrefix(line, []byte(":")) ||
+		bytes.HasPrefix(line, []byte("event:")) ||
+		bytes.HasPrefix(line, []byte("id:")) ||
+		bytes.HasPrefix(line, []byte("retry:"))
+}
+
+func (stream *streamReader[T]) dispatchEvent(data []byte, hasErrorPrefix bool) ([]byte, error) {
+	if !hasErrorPrefix {
+		return data, nil
+	}
+
+	if err := stream.errAccumulator.Write(data); err != nil {
+		return nil, err
+	}
+	respErr := stream.unmarshalError()
+	// respErr.Error can be nil even when respErr itself isn't:
+	// any payload that round-trips through unmarshaler.Unmarshal
+	// (an empty object, an aborted partial frame after context
+	// cancellation, etc.) ends up as a non-nil *ErrorResponse with
+	// a nil Error field. Wrapping that produced the famously
+	// useless "error, <nil>" message in #1060.
+	if respErr != nil && respErr.Error != nil {
+		return nil, fmt.Errorf("error, %w", respErr.Error)
+	}
+
+	return nil, nil
+}
+
+func (stream *streamReader[T]) handleReadError(readErr error) ([]byte, error) {
+	respErr := stream.unmarshalError()
+	if respErr != nil && respErr.Error != nil {
+		return nil, fmt.Errorf("error, %w", respErr.Error)
+	}
+	return nil, readErr
 }
 
 func (stream *streamReader[T]) unmarshalError() (errResp *ErrorResponse) {
