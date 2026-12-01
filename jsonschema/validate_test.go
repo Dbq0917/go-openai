@@ -44,6 +44,36 @@ func TestValidateAdditionalProperties(t *testing.T) {
 	}
 }
 
+func TestValidateAdditionalPropertiesSchema(t *testing.T) {
+	properties := map[string]jsonschema.Definition{"name": {Type: jsonschema.String}}
+	valid := map[string]any{"name": "test", "option": "value"}
+	invalid := map[string]any{"name": "test", "option": 42}
+	tests := []struct {
+		name                 string
+		additionalProperties any
+		data                 map[string]any
+		want                 bool
+	}{
+		{"definition accepts matching values", jsonschema.Definition{Type: jsonschema.String}, valid, true},
+		{"definition rejects mismatched values", jsonschema.Definition{Type: jsonschema.String}, invalid, false},
+		{"unmarshaled map accepts matching values", map[string]any{"type": "string"}, valid, true},
+		{"unmarshaled map rejects mismatched values", map[string]any{"type": "string"}, invalid, false},
+		{"true still allows anything", true, invalid, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			schema := jsonschema.Definition{
+				Type:                 jsonschema.Object,
+				Properties:           properties,
+				AdditionalProperties: tt.additionalProperties,
+			}
+			if got := jsonschema.Validate(schema, tt.data); got != tt.want {
+				t.Errorf("Validate() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestValidateAdditionalPropertiesRecursive(t *testing.T) {
 	closed := jsonschema.Definition{
 		Type:                 jsonschema.Object,

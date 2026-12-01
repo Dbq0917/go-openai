@@ -240,6 +240,22 @@ type Order struct {
 	Buyer  *User   `json:"buyer,omitempty"`
 }
 
+// embeddedMeta mimics common parameter structs that embed shared metadata.
+// Its fields must be promoted onto the parent instead of producing a
+// required "Meta" object the model cannot fill.
+type embeddedMeta struct {
+	TraceID string `json:"trace_id,omitempty"`
+	Source  string `json:"source"`
+}
+
+type toolParameters struct {
+	embeddedMeta
+	Name    string            `json:"name"`
+	Options map[string]string `json:"options"`
+	Counts  map[string]int    `json:"counts,omitempty"`
+	Any     map[string]any    `json:"any,omitempty"`
+}
+
 func TestStructToSchema(t *testing.T) {
 	type Tweet struct {
 		Text string `json:"text"`
@@ -449,6 +465,42 @@ func TestStructToSchema(t *testing.T) {
 						"type":"string"
 					}
 				},
+				"additionalProperties":false
+			}`,
+		},
+		{
+			name: "Test with map fields and embedded struct",
+			in:   toolParameters{},
+			want: `{
+				"type":"object",
+				"properties":{
+					"name":{
+						"type":"string"
+					},
+					"options":{
+						"type":"object",
+						"additionalProperties":{
+							"type":"string"
+						}
+					},
+					"counts":{
+						"type":"object",
+						"additionalProperties":{
+							"type":"integer"
+						}
+					},
+					"any":{
+						"type":"object",
+						"additionalProperties":true
+					},
+					"source":{
+						"type":"string"
+					},
+					"trace_id":{
+						"type":"string"
+					}
+				},
+				"required":["source","name","options"],
 				"additionalProperties":false
 			}`,
 		},
@@ -713,4 +765,78 @@ func structToMap(t *testing.T, v any) map[string]any {
 		return nil
 	}
 	return got
+}
+
+// Map parameters only accept string keys; values are expanded into an
+// additionalProperties value schema that validation must enforce.
+func TestGenerateSchemaForType_MapsAndValidation(t *testing.T) {
+	type Params struct {
+		Options map[string]string `json:"options"`
+	}
+	schema, err := jsonschema.GenerateSchemaForType(Params{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var dst Params
+	if err := schema.Unmarshal(`{"options":{"model":"gpt"}}`, &dst); err != nil {
+		t.Fatalf("valid map payload rejected: %v", err)
+	}
+	if err := schema.Unmarshal(`{"options":{"model":42}}`, &dst); err == nil {
+		t.Fatal("expected validation error for a value not matching the element schema")
+	}
+
+	type IntegerKeyMap struct {
+		M map[int]string `json:"m"`
+	}
+	if _, err := jsonschema.GenerateSchemaForType(IntegerKeyMap{}); err == nil {
+		t.Fatal("expected error for map with non-string keys")
+	}
+}
+
+// Embedded struct fields are flattened, so the model fills them directly
+// instead of a nested object named after the embedded type.
+func TestGenerateSchemaForType_EmbeddedFlattening(t *testing.T) {
+	type Meta struct {
+		TraceID string `json:"trace_id,omitempty"`
+	}
+	type Params struct {
+		Meta
+		Name string `json:"name"`
+	}
+	schema, err := jsonschema.GenerateSchemaForType(Params{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, ok := schema.Properties["Meta"]; ok {
+		t.Fatal("embedded struct must be flattened, not emitted as a Meta property")
+	}
+	for _, prop := range []string{"name", "trace_id"} {
+		if _, ok := schema.Properties[prop]; !ok {
+			t.Fatalf("expected flattened property %q", prop)
+		}
+	}
+	if containsString(schema.Required, "trace_id") {
+		t.Fatal("omitempty promoted field must not be required")
+	}
+	if !containsString(schema.Required, "name") {
+		t.Fatal("regular field without omitempty must stay required")
+	}
+
+	var dst Params
+	if err := schema.Unmarshal(`{"name":"n","trace_id":"t"}`, &dst); err != nil {
+		t.Fatalf("flattened payload rejected: %v", err)
+	}
+	if dst.TraceID != "t" || dst.Name != "n" {
+		t.Fatalf("unexpected destination: %+v", dst)
+	}
+}
+
+func containsString(s []string, v string) bool {
+	for _, item := range s {
+		if item == v {
+			return true
+		}
+	}
+	return false
 }

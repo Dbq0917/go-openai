@@ -125,11 +125,30 @@ func reflectSchema(t reflect.Type, defs map[string]Definition) (*Definition, err
 			return nil, err
 		}
 		d.Items = items
+	case reflect.Map:
+		// JSON object keys are always strings, so only maps with string keys
+		// can be represented. The values are expressed through
+		// additionalProperties, which keeps the object open for dynamic keys.
+		if t.Key().Kind() != reflect.String {
+			return nil, fmt.Errorf("unsupported type: %s (map keys must be strings)", t.Kind().String())
+		}
+		d.Type = Object
+		if t.Elem().Kind() == reflect.Interface {
+			// map[string]any is an open bag of values: JSON schema expresses
+			// this as additionalProperties accepting anything.
+			d.AdditionalProperties = true
+		} else {
+			valueDef, err := reflectSchema(t.Elem(), defs)
+			if err != nil {
+				return nil, err
+			}
+			d.AdditionalProperties = *valueDef
+		}
 	case reflect.Struct:
 		if t.Name() != "" {
 			if _, ok := defs[t.Name()]; !ok {
 				defs[t.Name()] = Definition{}
-				object, err := reflectSchemaObject(t, defs)
+				object, err := reflectSchemaObject(t, defs, make(map[string]bool))
 				if err != nil {
 					return nil, err
 				}
@@ -139,7 +158,7 @@ func reflectSchema(t reflect.Type, defs map[string]Definition) (*Definition, err
 		}
 		d.Type = Object
 		d.AdditionalProperties = false
-		object, err := reflectSchemaObject(t, defs)
+		object, err := reflectSchemaObject(t, defs, make(map[string]bool))
 		if err != nil {
 			return nil, err
 		}
@@ -151,7 +170,7 @@ func reflectSchema(t reflect.Type, defs map[string]Definition) (*Definition, err
 		}
 		d = *definition
 	case reflect.Invalid, reflect.Uintptr, reflect.Complex64, reflect.Complex128,
-		reflect.Chan, reflect.Func, reflect.Interface, reflect.Map,
+		reflect.Chan, reflect.Func, reflect.Interface,
 		reflect.UnsafePointer:
 		return nil, fmt.Errorf("unsupported type: %s", t.Kind().String())
 	default:
@@ -159,28 +178,96 @@ func reflectSchema(t reflect.Type, defs map[string]Definition) (*Definition, err
 	return &d, nil
 }
 
-func reflectSchemaObject(t reflect.Type, defs map[string]Definition) (*Definition, error) {
+func reflectSchemaObject(t reflect.Type, defs map[string]Definition, visiting map[string]bool) (*Definition, error) {
 	var d = Definition{
 		Type:                 Object,
 		AdditionalProperties: false,
 	}
 	properties := make(map[string]Definition)
 	var requiredFields []string
+	depth := make(map[string]int)
+	appendField := func(jsonTag string, fieldDepth int, item Definition, required bool) {
+		if existingDepth, ok := depth[jsonTag]; ok {
+			// Go's encoding/json keeps the shallowest field; ties resolve to
+			// the field encountered first.
+			if existingDepth <= fieldDepth {
+				return
+			}
+			requiredFields = removeRequired(requiredFields, jsonTag)
+		}
+		depth[jsonTag] = fieldDepth
+		properties[jsonTag] = item
+		if required {
+			requiredFields = append(requiredFields, jsonTag)
+		}
+	}
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
-		if !field.IsExported() {
+		if !field.Anonymous && !field.IsExported() {
 			continue
 		}
 		jsonTag := field.Tag.Get("json")
 		var required = true
+		jsonName := jsonTag
+		if idx := strings.Index(jsonName, ","); idx >= 0 {
+			jsonName = jsonName[:idx]
+		}
+		// An anonymous field without an explicit json name is embedded and
+		// its promoted fields are flattened into the parent object.
+		isEmbedded := field.Anonymous && jsonName == ""
 		switch {
 		case jsonTag == "-":
 			continue
 		case jsonTag == "":
 			jsonTag = field.Name
 		case strings.HasSuffix(jsonTag, ",omitempty"):
-			jsonTag = strings.TrimSuffix(jsonTag, ",omitempty")
 			required = false
+		}
+		jsonTag = strings.TrimSuffix(jsonTag, ",omitempty")
+		if isEmbedded {
+			embeddedType := field.Type
+			if embeddedType.Kind() == reflect.Pointer {
+				embeddedType = embeddedType.Elem()
+			}
+			if embeddedType.Kind() == reflect.Struct {
+				_, isVisiting := visiting[embeddedType.Name()]
+				if embeddedType.Name() != "" && isVisiting {
+					// Self-referential embedding cannot be flattened without
+					// recursing forever; keep it as a reference.
+					item, err := reflectSchema(field.Type, defs)
+					if err != nil {
+						return nil, err
+					}
+					appendField(embeddedType.Name(), 0, *item, required)
+					continue
+				}
+				if embeddedType.Name() != "" && !isVisiting {
+					visiting[embeddedType.Name()] = true
+				}
+				embedded, err := reflectSchemaObject(embeddedType, defs, visiting)
+				if embeddedType.Name() != "" && !isVisiting {
+					delete(visiting, embeddedType.Name())
+				}
+				if err != nil {
+					return nil, err
+				}
+				if required {
+					for embeddedName, embeddedDef := range embedded.Properties {
+						appendField(embeddedName, 1, embeddedDef, contains(embedded.Required, embeddedName))
+					}
+				} else {
+					// omitempty on the embedded field makes the whole group
+					// optional: promoted fields are never required.
+					for embeddedName, embeddedDef := range embedded.Properties {
+						appendField(embeddedName, 1, embeddedDef, false)
+					}
+				}
+				continue
+			}
+			jsonTag = field.Name
+		}
+		if jsonTag == "" {
+			jsonTag = field.Name
 		}
 
 		item, err := reflectSchema(field.Type, defs)
@@ -201,18 +288,23 @@ func reflectSchemaObject(t reflect.Type, defs map[string]Definition) (*Definitio
 			item.Nullable = nullable
 		}
 
-		properties[jsonTag] = *item
-
 		if s := field.Tag.Get("required"); s != "" {
 			required, _ = strconv.ParseBool(s)
 		}
-		if required {
-			requiredFields = append(requiredFields, jsonTag)
-		}
+		appendField(jsonTag, 0, *item, required)
 	}
 	d.Required = requiredFields
 	d.Properties = properties
 	return &d, nil
+}
+
+func removeRequired(fields []string, name string) []string {
+	for i, field := range fields {
+		if field == name {
+			return append(fields[:i], fields[i+1:]...)
+		}
+	}
+	return fields
 }
 
 func containsRef(def Definition, targetRef string) bool {
@@ -235,5 +327,37 @@ func containsRef(def Definition, targetRef string) bool {
 	if def.Items != nil && containsRef(*def.Items, targetRef) {
 		return true
 	}
+	if additional, ok := additionalPropertiesDefinition(def.AdditionalProperties); ok {
+		if containsRef(additional, targetRef) {
+			return true
+		}
+	}
 	return false
+}
+
+// additionalPropertiesDefinition normalizes the any-typed AdditionalProperties
+// field into a Definition. Schemas built programmatically store a Definition
+// directly, while unmarshaled schemas store a generic map.
+func additionalPropertiesDefinition(value any) (Definition, bool) {
+	switch v := value.(type) {
+	case Definition:
+		return v, true
+	case *Definition:
+		if v == nil {
+			return Definition{}, false
+		}
+		return *v, true
+	case map[string]any:
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return Definition{}, false
+		}
+		var def Definition
+		if err := json.Unmarshal(raw, &def); err != nil {
+			return Definition{}, false
+		}
+		return def, true
+	default:
+		return Definition{}, false
+	}
 }

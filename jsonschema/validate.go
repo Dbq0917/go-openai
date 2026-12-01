@@ -115,9 +115,22 @@ func validateObject(schema Definition, data any, defs map[string]Definition) boo
 	if !ok {
 		return false
 	}
+	additionalDef, hasAdditionalSchema := additionalPropertiesDefinition(schema.AdditionalProperties)
 	if allowAdditional, isBool := schema.AdditionalProperties.(bool); isBool && !allowAdditional {
 		for key := range dataMap {
 			if _, exists := schema.Properties[key]; !exists {
+				return false
+			}
+		}
+	}
+	if hasAdditionalSchema {
+		for key, value := range dataMap {
+			if _, exists := schema.Properties[key]; exists {
+				continue
+			}
+			// Extra keys are dynamic options: validate every value against
+			// the additionalProperties value schema instead of bypassing it.
+			if !Validate(additionalDef, value, WithDefs(defs)) {
 				return false
 			}
 		}
