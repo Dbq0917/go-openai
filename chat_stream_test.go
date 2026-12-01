@@ -1021,3 +1021,234 @@ func compareChatStreamResponseChoices(c1, c2 openai.ChatCompletionStreamChoice) 
 	}
 	return true
 }
+
+// TestCreateChatCompletionStreamThreeWayInterleavedToolCalls exercises one
+// request that opens three candidates (n=3), each returning one tool call whose
+// arguments are split into in-order fragments. The fragment chains of the
+// three routes are interleaved on the wire the way a chaotic upstream can
+// emit them. Reading stays frame-by-frame (the first partial frame is visible
+// immediately); the finalizer must keep the three candidates apart and hand
+// every argument continuation only to its own route, so finalization yields
+// exactly three complete tool calls.
+//
+//nolint:gocognit
+func TestCreateChatCompletionStreamThreeWayInterleavedToolCalls(t *testing.T) {
+	client, server, teardown := setupOpenAITestServer()
+	defer teardown()
+
+	const candidateCount = 3
+	const argumentsHead = `{"city":"`
+	const argumentsTail = `"}`
+	cities := []string{"Beijing", "Shanghai", "Shenzhen"}
+	callIDs := []string{"call-route-0", "call-route-1", "call-route-2"}
+
+	firstFrames := make([]openai.ChatCompletionStreamResponse, candidateCount)
+	middleFrames := make([]openai.ChatCompletionStreamResponse, candidateCount)
+	tailFrames := make([]openai.ChatCompletionStreamResponse, candidateCount)
+	finishFrames := make([]openai.ChatCompletionStreamResponse, candidateCount)
+
+	for route := 0; route < candidateCount; route++ {
+		toolCallIndex := 0
+		firstFrames[route] = openai.ChatCompletionStreamResponse{
+			ID:      fmt.Sprintf("chunk-first-%d", route),
+			Object:  "chat.completion.chunk",
+			Created: 1700000000 + int64(route),
+			Model:   openai.GPT3Dot5Turbo,
+			Choices: []openai.ChatCompletionStreamChoice{{
+				Index: route,
+				Delta: openai.ChatCompletionStreamChoiceDelta{
+					Role: openai.ChatMessageRoleAssistant,
+					ToolCalls: []openai.ToolCall{{
+						Index: &toolCallIndex,
+						ID:    callIDs[route],
+						Type:  openai.ToolTypeFunction,
+						Function: openai.FunctionCall{
+							Name:      "get_weather",
+							Arguments: argumentsHead,
+						},
+					}},
+				},
+			}},
+		}
+
+		middleCallIndex := 0
+		middleFrames[route] = openai.ChatCompletionStreamResponse{
+			ID:      fmt.Sprintf("chunk-middle-%d", route),
+			Object:  "chat.completion.chunk",
+			Created: 1700000100 + int64(route),
+			Model:   openai.GPT3Dot5Turbo,
+			Choices: []openai.ChatCompletionStreamChoice{{
+				Index: route,
+				Delta: openai.ChatCompletionStreamChoiceDelta{
+					ToolCalls: []openai.ToolCall{{
+						Index:    &middleCallIndex,
+						Function: openai.FunctionCall{Arguments: cities[route]},
+					}},
+				},
+			}},
+		}
+
+		tailCallIndex := 0
+		tailFrames[route] = openai.ChatCompletionStreamResponse{
+			ID:      fmt.Sprintf("chunk-tail-%d", route),
+			Object:  "chat.completion.chunk",
+			Created: 1700000200 + int64(route),
+			Model:   openai.GPT3Dot5Turbo,
+			Choices: []openai.ChatCompletionStreamChoice{{
+				Index: route,
+				Delta: openai.ChatCompletionStreamChoiceDelta{
+					ToolCalls: []openai.ToolCall{{
+						Index:    &tailCallIndex,
+						Function: openai.FunctionCall{Arguments: argumentsTail},
+					}},
+				},
+			}},
+		}
+
+		finishFrames[route] = openai.ChatCompletionStreamResponse{
+			ID:      fmt.Sprintf("chunk-finish-%d", route),
+			Object:  "chat.completion.chunk",
+			Created: 1700000300 + int64(route),
+			Model:   openai.GPT3Dot5Turbo,
+			Choices: []openai.ChatCompletionStreamChoice{{
+				Index:        route,
+				FinishReason: openai.FinishReasonToolCalls,
+			}},
+		}
+	}
+
+	// The per-route fragment chains stay in order; cross-route arrival order
+	// is deliberately scrambled.
+	orderedFrames := []openai.ChatCompletionStreamResponse{
+		firstFrames[0], firstFrames[1], firstFrames[2],
+		middleFrames[2], middleFrames[0], middleFrames[1],
+		tailFrames[1], tailFrames[0], tailFrames[2],
+		finishFrames[0], finishFrames[2], finishFrames[1],
+		{
+			ID:      "chunk-usage",
+			Object:  "chat.completion.chunk",
+			Created: 1700000400,
+			Model:   openai.GPT3Dot5Turbo,
+			Choices: []openai.ChatCompletionStreamChoice{},
+			Usage:   &openai.Usage{PromptTokens: 30, CompletionTokens: 12, TotalTokens: 42},
+		},
+	}
+
+	var dataBytes []byte
+	for _, frame := range orderedFrames {
+		payload, marshalErr := json.Marshal(frame)
+		if marshalErr != nil {
+			t.Fatalf("marshal stream frame: %v", marshalErr)
+		}
+		dataBytes = append(dataBytes, []byte("data: "+string(payload)+"\n\n")...)
+	}
+	dataBytes = append(dataBytes, []byte("data: [DONE]\n\n")...)
+
+	server.RegisterHandler("/v1/chat/completions", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, writeErr := w.Write(dataBytes)
+		checks.NoError(t, writeErr, "Write error")
+	})
+
+	stream, err := client.CreateChatCompletionStream(context.Background(), openai.ChatCompletionRequest{
+		Model: openai.GPT3Dot5Turbo,
+		N:     candidateCount,
+		Messages: []openai.ChatCompletionMessage{{
+			Role:    openai.ChatMessageRoleUser,
+			Content: "Call the weather tool for three cities.",
+		}},
+		Stream:        true,
+		StreamOptions: &openai.StreamOptions{IncludeUsage: true},
+	})
+	checks.NoError(t, err, "CreateChatCompletionStream returned error")
+	defer stream.Close()
+
+	finalizer := openai.NewChatCompletionStreamFinalizer()
+	var firstChunk *openai.ChatCompletionStreamResponse
+	receivedFrames := 0
+	for {
+		chunk, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			t.Fatalf("stream.Recv() failed: %v", recvErr)
+		}
+		receivedFrames++
+		if firstChunk == nil {
+			first := chunk
+			firstChunk = &first
+		}
+		finalizer.Add(chunk)
+	}
+
+	if receivedFrames != len(orderedFrames) {
+		t.Fatalf("received %d data frames, want %d", receivedFrames, len(orderedFrames))
+	}
+	if firstChunk == nil {
+		t.Fatal("expected the first stream frame to be visible immediately")
+	}
+	if len(firstChunk.Choices) != 1 || firstChunk.Choices[0].Index != 0 {
+		t.Fatalf("first frame must be the raw route-0 chunk, got %#v", firstChunk.Choices)
+	}
+	firstCalls := firstChunk.Choices[0].Delta.ToolCalls
+	if len(firstCalls) != 1 || firstCalls[0].ID != callIDs[0] {
+		t.Fatalf("first frame must immediately expose %s, got %#v", callIDs[0], firstCalls)
+	}
+	if firstCalls[0].Function.Arguments != argumentsHead {
+		t.Fatalf("first frame must remain the raw partial shard %q, got %q",
+			argumentsHead, firstCalls[0].Function.Arguments)
+	}
+
+	finalized := finalizer.Finalize()
+	if len(finalized.Choices) != candidateCount {
+		t.Fatalf("finalization merged the candidates into %d choices, want %d separate routes",
+			len(finalized.Choices), candidateCount)
+	}
+	if finalized.Usage == nil || finalized.Usage.TotalTokens != 42 {
+		t.Fatalf("usage must be taken from the empty-choices frame only, got %#v", finalized.Usage)
+	}
+
+	totalCalls := 0
+	for route := 0; route < candidateCount; route++ {
+		choice := finalized.Choices[route]
+		if choice.Index != route {
+			t.Errorf("finalized choice at position %d carries index %d", route, choice.Index)
+		}
+		if choice.FinishReason != openai.FinishReasonToolCalls {
+			t.Errorf("route %d finish reason = %q, want %q",
+				route, choice.FinishReason, openai.FinishReasonToolCalls)
+		}
+		if len(choice.Delta.ToolCalls) != 1 {
+			t.Fatalf("route %d has %d tool calls after finalization, want exactly one complete call",
+				route, len(choice.Delta.ToolCalls))
+		}
+
+		call := choice.Delta.ToolCalls[0]
+		totalCalls++
+		if call.ID != callIDs[route] {
+			t.Errorf("route %d call ID = %q, want %q", route, call.ID, callIDs[route])
+		}
+		if call.Type != openai.ToolTypeFunction {
+			t.Errorf("route %d call type = %q, want %q", route, call.Type, openai.ToolTypeFunction)
+		}
+		if call.Function.Name != "get_weather" {
+			t.Errorf("route %d function name = %q, want get_weather", route, call.Function.Name)
+		}
+		wantArguments := argumentsHead + cities[route] + argumentsTail
+		if call.Function.Arguments != wantArguments {
+			t.Errorf("route %d arguments = %q, want %q (continuation shards must stay on their own route)",
+				route, call.Function.Arguments, wantArguments)
+		}
+		var parsedArguments map[string]string
+		if jsonErr := json.Unmarshal([]byte(call.Function.Arguments), &parsedArguments); jsonErr != nil {
+			t.Errorf("route %d reassembled arguments are not valid JSON: %v", route, jsonErr)
+		} else if parsedArguments["city"] != cities[route] {
+			t.Errorf("route %d city = %q, want %q", route, parsedArguments["city"], cities[route])
+		}
+	}
+
+	if totalCalls != candidateCount {
+		t.Fatalf("finalization produced %d complete tool calls, want %d", totalCalls, candidateCount)
+	}
+}
